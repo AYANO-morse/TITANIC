@@ -1,0 +1,378 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>3D GLB Editor - Safe Auto-Backup (612MB+ OK)</title>
+    <style>
+        body { margin: 0; overflow: hidden; font-family: sans-serif; background-color: #222; color: #fff; }
+        #ui-container { 
+            position: absolute; top: 20px; left: 20px; z-index: 10; 
+            background: rgba(30, 30, 30, 0.95); padding: 20px; border-radius: 12px; 
+            box-shadow: 0 4px 20px rgba(0,0,0,0.5); width: 280px; border: 1px solid #444;
+        }
+        h3 { margin-top: 0; font-size: 16px; border-bottom: 1px solid #444; padding-bottom: 8px; color: #fff; }
+        label { font-size: 11px; font-weight: bold; color: #aaa; display: block; margin-top: 10px; }
+        input[type="file"] { margin: 8px 0; width: 100%; font-size: 12px; color: #ccc; }
+        .btn-group { display: flex; gap: 5px; margin: 8px 0; }
+        button { 
+            flex: 1; padding: 8px; font-size: 12px; border: 1px solid #555; 
+            background: #333; color: #fff; border-radius: 4px; cursor: pointer; 
+        }
+        button:hover { background: #444; }
+        button.active { background: #007bff; border-color: #0056b3; }
+        select { width: 100%; margin-top: 8px; padding: 5px; border-radius: 4px; border: 1px solid #555; background: #333; color: #fff; font-size: 13px; }
+        #btn-delete { width: 100%; background: #dc3545; border: none; padding: 6px; font-size: 12px; border-radius: 4px; margin-top: 6px; font-weight: bold; color: white; cursor: pointer;}
+        #btn-delete:hover { background: #bd2130; }
+        #btn-export { width: 100%; background: #28a745; color: white; border: none; padding: 12px; font-weight: bold; border-radius: 6px; margin-top: 15px; cursor: pointer; font-size: 14px;}
+        #btn-export:hover { background: #218838; }
+        
+        .help-text { font-size: 11px; color: #bbb; background: #2a2a2a; padding: 8px; border-radius: 4px; margin-top: 10px; line-height: 1.4; border: 1px solid #3c3c3c; }
+        
+        /* バックアップ状態インジケーター */
+        #backup-status { font-size: 11px; color: #28a745; text-align: center; margin-top: 5px; font-weight: bold; }
+        
+        #loading { 
+            position: absolute; top: 20px; right: 20px; background: rgba(0,0,0,0.9); color: #fff; 
+            padding: 15px 25px; border-radius: 20px; font-size: 14px; display: none; z-index: 10; 
+            box-shadow: 0 4px 15px rgba(0,0,0,0.6); border: 1px solid #ffc107;
+        }
+    </style>
+    <script type="importmap">
+        {
+            "imports": {
+                "three": "https://unpkg.com/three@0.160.0/build/three.module.js",
+                "three/addons/": "https://unpkg.com/three@0.160.0/examples/jsm/"
+            }
+        }
+    </script>
+</head>
+<body>
+    <div id="loading">処理中...</div>
+
+    <div id="ui-container">
+        <h3>GLB Multi-Editor (自動保存付)</h3>
+        
+        <label>ファイルを読み込む</label>
+        <input type="file" id="file-input" accept=".glb" multiple>
+        
+        <label>変形操作</label>
+        <div class="btn-group">
+            <button id="btn-translate" class="active">移動</button>
+            <button id="btn-rotate">回転</button>
+            <button id="btn-scale">拡縮</button>
+        </div>
+        
+        <label>オブジェクト一覧</label>
+        <select id="object-list" size="6"></select>
+        <button id="btn-delete">選択オブジェクトを削除</button>
+        
+        <div id="backup-status">自動保存作動中 (3秒毎)</div>
+
+        <div class="help-text">
+            <strong>操作方法:</strong><br>
+            ・W/S/A/D/R/F : 位置の微調整<br>
+            ・Delete / Backspace : 削除<br>
+            ※再起動時、同じファイル名を読み込めば自動で前回の位置に復元されます。
+        </div>
+
+        <button id="btn-export">超軽量モードでGLB書き出し</button>
+    </div>
+
+    <script type="module">
+        import * as THREE from 'three';
+        import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+        import { TransformControls } from 'three/addons/controls/TransformControls.js';
+        import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+        import { GLTFExporter } from 'three/addons/exporters/GLTFExporter.js';
+
+        // 1. Scene, Camera, Renderer
+        const scene = new THREE.Scene();
+        scene.background = new THREE.Color(0x1a1a1a);
+        
+        const gridHelper = new THREE.GridHelper(50, 50, 0x555555, 0x333333);
+        scene.add(gridHelper);
+
+        const camera = new THREE.PerspectiveCamera(60, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.set(5, 5, 8);
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+        document.body.appendChild(renderer.domElement);
+
+        const ambientLight = new THREE.AmbientLight(0xffffff, 1.5);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1.0);
+        dirLight.position.set(10, 20, 10);
+        scene.add(dirLight);
+
+        // 2. Groups & Controls
+        const exportGroup = new THREE.Group();
+        scene.add(exportGroup);
+
+        const orbit = new OrbitControls(camera, renderer.domElement);
+        orbit.enableDamping = true;
+        orbit.dampingFactor = 0.05;
+
+        const transformControl = new TransformControls(camera, renderer.domElement);
+        transformControl.addEventListener('dragging-changed', (event) => {
+            orbit.enabled = !event.value;
+        });
+        scene.add(transformControl);
+
+        const fileInput = document.getElementById('file-input');
+        const objectListUI = document.getElementById('object-list');
+        const loadingUI = document.getElementById('loading');
+        const backupStatusUI = document.getElementById('backup-status');
+
+        // 3. Object List UI
+        function updateObjectList() {
+            objectListUI.innerHTML = '';
+            exportGroup.children.forEach((object) => {
+                const option = document.createElement('option');
+                option.text = object.name;
+                option.value = object.uuid;
+                objectListUI.appendChild(option);
+            });
+            if (transformControl.object) {
+                objectListUI.value = transformControl.object.uuid;
+            }
+        }
+
+        // 4. Load Files & Restore Backup (復元ロジック内蔵)
+        const loader = new GLTFLoader();
+        fileInput.addEventListener('change', async (event) => {
+            const files = event.target.files;
+            if (!files.length) return;
+            loadingUI.innerText = "巨大ファイルをパース中...";
+            loadingUI.style.display = 'block';
+
+            // バックアップ履歴を読み込む
+            const savedData = JSON.parse(localStorage.getItem('glb_editor_backup') || '{}');
+
+            for (const file of Array.from(files)) {
+                const url = URL.createObjectURL(file);
+                const modelName = file.name.replace(/\.[^/.]+$/, "");
+
+                try {
+                    const gltf = await new Promise((resolve, reject) => {
+                        loader.load(url, resolve, undefined, reject);
+                    });
+                    const model = gltf.scene;
+                    model.name = modelName;
+
+                    // ★【復元チェック】このファイル名のバックアップデータがあれば位置を復元
+                    if (savedData[modelName]) {
+                        const s = savedData[modelName];
+                        model.position.set(s.pos.x, s.pos.y, s.pos.z);
+                        model.rotation.set(s.rot.x, s.rot.y, s.rot.z);
+                        model.scale.set(s.scale.x, s.scale.y, s.scale.z);
+                        console.log(`${modelName} の位置をバックアップから復元しました`);
+                    }
+
+                    exportGroup.add(model);
+                    URL.revokeObjectURL(url);
+                    transformControl.attach(model);
+                    updateObjectList();
+                } catch (error) {
+                    console.error(error);
+                    alert(`${file.name} の読み込みに失敗しました。Safariの開発設定からメモリ上限を解放してください。`);
+                }
+            }
+            loadingUI.style.display = 'none';
+            fileInput.value = '';
+        });
+
+        // -------------------------------------------------------------
+        // ★【新機能】3秒毎の自動バックアップ処理
+        // -------------------------------------------------------------
+        setInterval(() => {
+            if (exportGroup.children.length === 0) return;
+
+            const backupData = {};
+            exportGroup.children.forEach(model => {
+                // ファイル名（name）をキーにして、位置・回転・拡大率を記録
+                backupData[model.name] = {
+                    pos: { x: model.position.x, y: model.position.y, z: model.position.z },
+                    rot: { x: model.rotation.x, y: model.rotation.y, z: model.rotation.z },
+                    scale: { x: model.scale.x, y: model.scale.y, z: model.scale.z }
+                };
+            });
+
+            // ブラウザのストレージに保存（テキストデータなので一瞬かつ軽量）
+            localStorage.setItem('glb_editor_backup', JSON.stringify(backupData));
+            
+            // UI上の見た目を一瞬光らせる
+            backupStatusUI.innerText = "自動保存完了！";
+            backupStatusUI.style.color = "#00ffcc";
+            setTimeout(() => {
+                backupStatusUI.innerText = "自動保存作動中 (3秒毎)";
+                backupStatusUI.style.color = "#28a745";
+            }, 800);
+
+        }, 3000); // 3000ミリ秒 = 3秒
+
+        // 5. Modes
+        const buttons = {
+            translate: document.getElementById('btn-translate'),
+            rotate: document.getElementById('btn-rotate'),
+            scale: document.getElementById('btn-scale')
+        };
+        function setMode(mode) {
+            transformControl.setMode(mode);
+            Object.keys(buttons).forEach(key => buttons[key].classList.toggle('active', key === mode));
+        }
+        buttons.translate.addEventListener('click', () => setMode('translate'));
+        buttons.rotate.addEventListener('click', () => setMode('rotate'));
+        buttons.scale.addEventListener('click', () => setMode('scale'));
+
+        // 6. Selection Linkage
+        objectListUI.addEventListener('change', (event) => {
+            const targetObj = exportGroup.children.find(obj => obj.uuid === event.target.value);
+            if (targetObj) transformControl.attach(targetObj);
+        });
+
+        const raycaster = new THREE.Raycaster();
+        const mouse = new THREE.Vector2();
+        window.addEventListener('pointerdown', (event) => {
+            if (event.target.closest('#ui-container')) return;
+            mouse.x = (event.clientX / window.innerWidth) * 2 - 1;
+            mouse.y = -(event.clientY / window.innerHeight) * 2 + 1;
+            raycaster.setFromCamera(mouse, camera);
+            const intersects = raycaster.intersectObjects(exportGroup.children, true);
+
+            if (intersects.length > 0) {
+                let rootModel = intersects[0].object;
+                while (rootModel.parent && rootModel.parent !== exportGroup) rootModel = rootModel.parent;
+                transformControl.attach(rootModel);
+            } else {
+                if (!transformControl.dragging) transformControl.detach();
+            }
+            updateObjectList();
+        });
+
+        // 7. Delete & Cleanup VRAM
+        function deleteSelectedObject() {
+            const targetObj = transformControl.object;
+            if (!targetObj) return;
+            transformControl.detach();
+            exportGroup.remove(targetObj);
+            targetObj.traverse((child) => {
+                if (child.isMesh) {
+                    if (child.geometry) child.geometry.dispose();
+                    if (child.material) {
+                        if (Array.isArray(child.material)) child.material.forEach(m => disposeMaterial(m));
+                        else disposeMaterial(child.material);
+                    }
+                }
+            });
+            updateObjectList();
+        }
+        function disposeMaterial(material) {
+            material.dispose();
+            for (const key in material) {
+                if (material[key] && material[key].isTexture) material[key].dispose();
+            }
+        }
+        document.getElementById('btn-delete').addEventListener('click', deleteSelectedObject);
+
+        // Keyboard Move
+        const keysPressed = {};
+        const moveSpeed = 0.03; 
+        window.addEventListener('keydown', (event) => {
+            if (document.activeElement.tagName === 'INPUT' || document.activeElement.tagName === 'SELECT') return;
+            keysPressed[event.key.toLowerCase()] = true;
+            if (event.key === 'Delete' || event.key === 'Backspace') deleteSelectedObject();
+        });
+        window.addEventListener('keyup', (event) => { keysPressed[event.key.toLowerCase()] = false; });
+
+        function handleKeyboardMove() {
+            const target = transformControl.object;
+            if (!target) return;
+            if (keysPressed['w']) target.position.z -= moveSpeed;
+            if (keysPressed['s']) target.position.z += moveSpeed;
+            if (keysPressed['a']) target.position.x -= moveSpeed;
+            if (keysPressed['d']) target.position.x += moveSpeed;
+            if (keysPressed['r']) target.position.y += moveSpeed;
+            if (keysPressed['f']) target.position.y -= moveSpeed;
+        }
+
+        // 8. Extreme Capacity Export
+        document.getElementById('btn-export').addEventListener('click', async () => {
+            if (exportGroup.children.length === 0) return;
+
+            transformControl.detach();
+            loadingUI.innerText = "メモリ安全モードで書き出し中...";
+            loadingUI.style.display = 'block';
+            await new Promise(resolve => setTimeout(resolve, 100));
+
+            renderer.clear();
+            renderer.info.reset();
+
+            const originalMaterials = new Map();
+            const dummyMaterial = new THREE.MeshStandardMaterial({ color: 0xcccccc });
+
+            exportGroup.traverse((child) => {
+                if (child.isMesh && child.material) {
+                    originalMaterials.set(child.uuid, child.material);
+                    child.material = dummyMaterial;
+                }
+            });
+
+            const exporter = new GLTFExporter();
+            const exportOptions = {
+                binary: true,
+                animations: [], 
+                maxByteLength: 1024 * 1024 * 1000 
+            };
+
+            exporter.parse(
+                exportGroup,
+                (gltf) => {
+                    const blob = new Blob([gltf], { type: 'model/gltf-binary' });
+                    const url = URL.createObjectURL(blob);
+                    const link = document.createElement('a');
+                    link.href = url;
+                    link.download = 'arranged_scene.glb';
+                    document.body.appendChild(link);
+                    link.click();
+                    
+                    document.body.removeChild(link);
+                    URL.revokeObjectURL(url);
+
+                    exportGroup.traverse((child) => {
+                        if (child.isMesh && originalMaterials.has(child.uuid)) {
+                            child.material = originalMaterials.get(child.uuid);
+                        }
+                    });
+
+                    loadingUI.style.display = 'none';
+                    updateObjectList();
+                },
+                (error) => {
+                    console.error(error);
+                    alert('エクスポートに失敗。ファイルがSafariのメモリ限界を超えています。別窓表示にするかMac版Chromeをお試しください。');
+                    loadingUI.style.display = 'none';
+                },
+                exportOptions
+            );
+        });
+
+        // 9. Resize & Loop
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        function animate() {
+            requestAnimationFrame(animate);
+            handleKeyboardMove();
+            orbit.update();
+            renderer.render(scene, camera);
+        }
+        animate();
+    </script>
+</body>
+</html>
